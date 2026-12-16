@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scd2-history-loader"
+version = "0.1.0"
+description = "Offline SCD Type 2 loader: keep full history of a changing table, with checks and point-in-time queries"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+scd2 = "scd2.cli:main"
+
+[tool.setuptools]
+packages = ["scd2"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
