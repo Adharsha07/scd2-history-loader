@@ -40,6 +40,112 @@ Each day a CSV extract arrives with the customers that changed (`customer_id, na
 
 The first six are plain SQL queries in `scd2/checks.py`, the same ones you would schedule against a warehouse.
 
+## Architecture and flow
+
+### Architecture diagram
+
+The parts of the project and how data moves between them, from the generated extracts to the SQLite history table, the checks and the command line.
+
+```mermaid
+flowchart TB
+    subgraph Inputs["Inputs"]
+        GEN["generate and write_dataset<br/>generate.py, seeded"]
+        EXT[("extract_YYYY-MM-DD.csv<br/>one messy file per day")]
+        TRUTH[("truth_events.csv<br/>the real history")]
+    end
+
+    subgraph Ingest["Ingestion, loader.py"]
+        PARSE["parse_rows<br/>tidy, hash, reject bad rows"]
+        STAGE["stage<br/>drop duplicates, last row wins"]
+        APPLY["apply_changes<br/>one transaction per file"]
+    end
+
+    subgraph Store["Storage, dim.db SQLite, schema.py"]
+        direction LR
+        LOG[("change_log<br/>one row per customer and moment")]
+        AUDIT[("load_audit<br/>file hash and counts")]
+    end
+
+    subgraph Core["Core logic, loader.py"]
+        SYNC["_sync_key and build_timeline<br/>rebuild touched customers by updated_at"]
+    end
+
+    subgraph Hist["History table, dim.db SQLite"]
+        DIM[("dim_customer<br/>SCD2 history table")]
+    end
+
+    subgraph Checks["Checks, checks.py"]
+        direction LR
+        RUN["run_checks<br/>six SQL rules"]
+        IDEM["check_idempotent<br/>re-run writes 0 rows"]
+        REC["reconcile_with_truth<br/>point-in-time lookups"]
+    end
+
+    subgraph Out["Interfaces"]
+        Q["as_of, as_of_table, history<br/>queries.py"]
+        CLI["scd2 CLI, cli.py<br/>generate, load, check, history, as-of, demo"]
+        CI["GitHub Actions CI<br/>pytest, demo, CLI round trip"]
+    end
+
+    SF["sql/snowflake_scd2.sql<br/>stream, MERGE, task"]
+
+    GEN --> EXT
+    GEN --> TRUTH
+    EXT --> PARSE
+    PARSE --> STAGE
+    STAGE --> APPLY
+    APPLY -- "new changes only" --> LOG
+    APPLY -- "one row per load" --> AUDIT
+    LOG --> SYNC
+    SYNC -- "write only the differences" --> DIM
+    DIM --> RUN
+    DIM --> IDEM
+    DIM --> REC
+    TRUTH --> REC
+    DIM --> Q
+    RUN --> CLI
+    IDEM --> CLI
+    REC --> CLI
+    Q --> CLI
+    CLI --> CI
+    SF -. "same pattern in Snowflake, reference only" .-> DIM
+```
+
+The generator writes one messy CSV per day plus `truth_events.csv`, the answer key of what really happened. The loader parses, tidies and stages each file, then adds only new changes to `change_log` and records the load in `load_audit`. For every customer that got something new, the timeline is rebuilt from the full log in time order and only the rows that differ are written to `dim_customer`. The checks, the point-in-time queries and the CLI all read from `dim_customer`, and CI runs the tests, the demo and a generate, load and check round trip.
+
+### Step-by-step flow
+
+What happens when one daily extract is loaded and then checked.
+
+```mermaid
+flowchart TD
+    S(["Start: daily extract CSV"]) --> P["Read each row"]
+    P --> D1{"Customer id, time and op readable?"}
+    D1 -- "no" --> REJ["Reject the row with a reason"]
+    D1 -- "yes" --> T["Tidy values and fingerprint them with a hash"]
+    REJ --> ST["Stage: group rows by customer and updated_at"]
+    T --> ST
+    ST --> D2{"Same moment, different values?"}
+    D2 -- "yes" --> W["Last row in the file wins"]
+    D2 -- "no" --> D3
+    W --> D3{"Already in change_log with the same hash?"}
+    D3 -- "yes" --> SK["Skip it, already loaded"]
+    D3 -- "no" --> UP["Upsert into change_log"]
+    SK --> D4{"Any customer got a new change?"}
+    UP --> D4
+    D4 -- "no" --> NOOP["0 rows written, the re-run is a no-op"]
+    D4 -- "yes" --> RB["Rebuild each touched customer from the log in time order, merging back-to-back identical versions"]
+    RB --> WR["Write only the rows that differ to dim_customer"]
+    NOOP --> AU["Record counts in load_audit and commit"]
+    WR --> AU
+    AU --> CH["scd2 check: six SQL rules, plus truth_events.csv if given"]
+    CH --> D5{"Every check passes?"}
+    D5 -- "yes" --> OK(["Exit 0"])
+    D5 -- "no" --> BAD(["Exit 1, CI goes red"])
+```
+
+Rows with an unreadable id, time or op code are set aside with a reason instead of stopping the load. A change already held in `change_log` with the same hash is skipped, which is why running the same file twice writes 0 rows. Only customers with a new change are rebuilt, and the rebuild always sorts the full log by `updated_at`, so late rows land in the right place whatever order the files arrive in. `scd2 check` exits with 1 if any check fails, which is what turns CI red.
+
 ## Run it
 
 ```bash
